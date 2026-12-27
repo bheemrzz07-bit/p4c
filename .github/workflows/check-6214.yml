@@ -1,0 +1,100 @@
+# Temporary workflow for the fork only. Keep this file out of the upstream PR.
+name: Check Tofino 6214
+on:
+  push:
+    branches: [check-6214]
+permissions:
+  contents: read
+concurrency:
+  group: check-6214
+  cancel-in-progress: true
+jobs:
+  inspect:
+    if: github.repository == 'bheemrzz07-bit/p4c'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - name: Check out the current fix branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: fix-tofino-register-liveness-6214
+          persist-credentials: false
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Prepare the input from p4lang/p4c issue 6214
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/input6214" "$RUNNER_TEMP/report6214"
+          git rev-parse HEAD | tee "$RUNNER_TEMP/report6214/commit.txt"
+          cd "$RUNNER_TEMP/input6214"
+          base=https://raw.githubusercontent.com/oxidecomputer/dendrite
+          rev=bf0512b72c9641f8fb3f6b60921cc43a6c2ab986
+          old=bc40ea7a55a38a3d23393632f62611c55da4969b
+          for name in constants headers metadata parser port_bitmap_check route_selector sidecar; do
+            curl -fsSL --retry 3 "$base/$rev/dpd/p4/$name.p4" -o "$name.p4"
+          done
+          curl -fsSL --retry 3 "$base/$old/dpd/p4/parser.p4" -o old.p4
+          mv parser.p4 merged.p4
+          {
+            sed -n '1,146p' merged.p4
+            sed -n '146,227p' old.p4
+            sed -n '180,$p' merged.p4
+          } > parser.p4
+          sed '193,212d' sidecar.p4 > repro.p4
+          echo '8eb25174782424b86e5ccc6420f8a3f099d7730893d435ebd6293de78a6e013a  parser.p4' | sha256sum -c -
+          echo 'cbef0cce46e64381fc49740affd9543cd268eb18a280f4dd23e609f6976d7a2e  repro.p4' | sha256sum -c -
+
+      - name: Build and install P4C with Tofino
+        env:
+          IMAGE_TYPE: test
+          BUILD_GENERATOR: Ninja
+          ENABLE_TOFINO: 'ON'
+          ENABLE_GTESTS: 'OFF'
+          ENABLE_TEST_TOOLS: 'OFF'
+          ENABLE_BMV2: 'OFF'
+          ENABLE_EBPF: 'OFF'
+          ENABLE_UBPF: 'OFF'
+          ENABLE_DPDK: 'OFF'
+          ENABLE_P4TC: 'OFF'
+          ENABLE_P4FMT: 'OFF'
+          ENABLE_P4TEST: 'OFF'
+          ENABLE_P4C_GRAPHS: 'OFF'
+          ENABLE_WERROR: 'OFF'
+        run: tools/ci-build.sh
+
+      - name: Compile the example and collect parser instructions
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f "$HOME/p4-python-venv/bin/activate" ]]; then
+            source "$HOME/p4-python-venv/bin/activate"
+          elif [[ -f .venv/bin/activate ]]; then
+            source .venv/bin/activate
+          fi
+          cd "$RUNNER_TEMP/input6214"
+          report="$RUNNER_TEMP/report6214"
+          p4c --version 2>&1 | tee "$report/version.txt"
+          p4c -g --target tofino2 --arch default --num-stages-override=19 -I . -o out repro.p4 2>&1 | tee "$report/compile.log"
+          asm=out/pipe/repro.bfa
+          test -s "$asm"
+          cp "$asm" "$report/"
+          grep -nE 'parse_ipv4|validate_ipv4_mcast|byte3|0x0100' "$asm" > "$report/lines.txt" || true
+          {
+            echo '### Issue 6214 assembly inspection'
+            echo "Compiler commit $(cat "$report/commit.txt")"
+            echo 'A successful build only confirms that assembly was generated. Inspect the instructions and run packet tests before claiming a fix.'
+            echo '~~~text'
+            head -100 "$report/lines.txt"
+            echo '~~~'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Save compiler output
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tofino-6214
+          path: ${{ runner.temp }}/report6214/
+          retention-days: 7
+          if-no-files-found: warn
