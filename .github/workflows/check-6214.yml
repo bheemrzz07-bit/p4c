@@ -93,10 +93,23 @@ jobs:
             test -s "$1/pipe/repro.bfa"
             cp "$1/pipe/repro.bfa" "$report/$1.bfa"
           )
+          mkdir -p "$RUNNER_TEMP/reduced"
+          git archive "$(cat "$report/commit.txt")" testdata/tofino/common testdata/tofino/tofino2_only/issue6214.p4 testdata/tofino/tofino2_only/issue6214.stf | tar -x -C "$RUNNER_TEMP/reduced"
+          reduced="$RUNNER_TEMP/reduced/testdata/tofino/tofino2_only"
+          cp "$reduced/issue6214.stf" "$report/"
+          compile_reduced() (
+            cd "$reduced"
+            p4c -g --target tofino2 --arch t2na -Xp4c=--disable-parse-depth-limit -o "$1" issue6214.p4 2>&1 | tee "$report/reduced-$1.log"
+            test -s "$1/pipe/issue6214.bfa"
+            cp "$1/pipe/issue6214.bfa" "$report/reduced-$1.bfa"
+          )
+          compile_reduced before
           compile_example before
           git switch --detach "$(cat "$report/commit.txt")"
+          cmake -S . -B build
           cmake --build build --parallel "$(nproc)"
           sudo cmake --install build
+          compile_reduced after
           compile_example after
 
       - name: Check the original failure and 12 fixed parser paths
@@ -207,7 +220,8 @@ jobs:
             source .venv/bin/activate
           fi
           cd build
-          ctest -j 4 --no-tests=error --output-on-failure -R tofino 2>&1 | tee "$RUNNER_TEMP/report6214/ctest.log"
+          ctest -j 2 --no-tests=error --output-on-failure -R 'tofino2(-ptf)?/issue6214[.]p4$' 2>&1 | tee "$RUNNER_TEMP/report6214/issue6214.log"
+          ctest -j 4 --no-tests=error --output-on-failure -R tofino -E 'issue6214[.]p4$' 2>&1 | tee "$RUNNER_TEMP/report6214/ctest.log"
 
       - name: Save both compiler outputs
         if: always()
