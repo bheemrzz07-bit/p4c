@@ -14,10 +14,10 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 180
     steps:
-      - name: Check out the current fix branch
+      - name: Check out the tested revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: fix-tofino-register-liveness-6214
+          ref: 2ebe878e22d77f848e8eabd7d53354e3f202bd33
           persist-credentials: false
           fetch-depth: 0
           submodules: recursive
