@@ -1,0 +1,27 @@
+name: Tofino 6214 formatting
+on:
+  push:
+    branches: [check-6214-format]
+permissions:
+  contents: read
+jobs:
+  lint:
+    if: github.repository == 'bheemrzz07-bit/p4c'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: fix-tofino-register-liveness-6214
+          persist-credentials: false
+      - name: Check the parser allocator
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          file=backends/tofino/bf-p4c/parde/allocate_parser_match_register.cpp
+          python3 -m venv "$RUNNER_TEMP/lint"
+          source "$RUNNER_TEMP/lint/bin/activate"
+          python -m pip install --disable-pip-version-check clang-format==18.1.8
+          python tools/cpplint.py --root="$PWD" --extensions=h,hpp,cpp,ypp,l "$file"
+          clang-format -i "$file"
+          git diff --exit-code -- "$file"
