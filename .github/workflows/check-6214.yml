@@ -144,13 +144,17 @@ jobs:
 
 
           def trace(parser, vlan, mac, ttl):
-              state, states = parser
               # Tofino2 ingress metadata and port metadata precede Ethernet in this input.
               packet = bytearray(32) + bytes.fromhex(mac + " 020000000001")
               if vlan:
                   packet += bytes.fromhex("8100 0001")
               packet += bytes.fromhex("0800 4500 001c 0000 0000") + bytes([ttl, 17])
               packet += bytes.fromhex("0000 c0000201 ef010203 04d2 162e 0008 0000") + bytes(48)
+              return follow(parser, packet)
+
+
+          def follow(parser, packet):
+              state, states = parser
               pos, regs, scratch = 0, {}, {}
               prefix = None
               for _ in range(32):
@@ -201,6 +205,32 @@ jobs:
                   if (key, result) != (mac[:4], expected):
                       raise SystemExit(f"Expected {mac[:4]} and {expected}")
           print("Reproduced the baseline error. All 12 fixed assembly paths passed.")
+
+          # Replay the exact STF inputs through the original example's parser.
+          frames = []
+          for line in Path("issue6214.stf").read_text().splitlines():
+              if not line or line.startswith("#"):
+                  continue
+              op, port, data = line.split()
+              raw = bytes.fromhex(data)
+              if op == "packet" and port == "8":
+                  frames.append([raw, "invalid_mac"])
+              elif op == "expect" and port == "9" and raw == frames[-1][0]:
+                  frames[-1][1] = "parse_udp"
+              else:
+                  raise ValueError(line)
+          coverage = set()
+          for frame, expected in frames:
+              tagged = frame[12:14].hex() == "8100"
+              observed = follow(after, bytes(32) + frame)
+              if observed != (frame[:2].hex(), expected):
+                  raise SystemExit(f"Unexpected parser result {observed} for {frame.hex()}")
+              if expected == "parse_udp" and follow(before, bytes(32) + frame) != ("0111", "invalid_mac"):
+                  raise SystemExit("The baseline did not reproduce the failure")
+              coverage.add((tagged, expected))
+          if len(coverage) != 4:
+              raise SystemExit("Missing a tagged or untagged positive or negative case")
+          print("All four STF inputs took the expected path in the original example.")
           PY
           echo '### Tofino 2 assembly checks for issue 6214' >> "$GITHUB_STEP_SUMMARY"
           echo "Before $(cat base.txt) and after $(cat commit.txt)" >> "$GITHUB_STEP_SUMMARY"
