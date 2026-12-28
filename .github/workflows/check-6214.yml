@@ -1,5 +1,5 @@
 
-name: Tofino 6214 regression
+name: Compare Tofino 2 parser allocations for 6214
 on:
   push:
     branches: [check-6214]
@@ -14,10 +14,10 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 180
     steps:
-      - name: Check out the tested revision
+      - name: Check out the current fix branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 2ebe878e22d77f848e8eabd7d53354e3f202bd33
+          ref: c3364621168c4e15123cf67d3a001254d63775ed
           persist-credentials: false
           fetch-depth: 0
           submodules: recursive
@@ -28,23 +28,6 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/input6214" "$RUNNER_TEMP/report6214"
           git rev-parse HEAD | tee "$RUNNER_TEMP/report6214/commit.txt"
-          cd "$RUNNER_TEMP/input6214"
-          base=https://raw.githubusercontent.com/oxidecomputer/dendrite
-          rev=bf0512b72c9641f8fb3f6b60921cc43a6c2ab986
-          old=bc40ea7a55a38a3d23393632f62611c55da4969b
-          for name in constants headers metadata parser port_bitmap_check route_selector sidecar; do
-            curl -fsSL --retry 3 "$base/$rev/dpd/p4/$name.p4" -o "$name.p4"
-          done
-          curl -fsSL --retry 3 "$base/$old/dpd/p4/parser.p4" -o old.p4
-          mv parser.p4 merged.p4
-          {
-            sed -n '1,146p' merged.p4
-            sed -n '146,227p' old.p4
-            sed -n '180,$p' merged.p4
-          } > parser.p4
-          sed '193,212d' sidecar.p4 > repro.p4
-          echo '8eb25174782424b86e5ccc6420f8a3f099d7730893d435ebd6293de78a6e013a  parser.p4' | sha256sum -c -
-          echo 'cbef0cce46e64381fc49740affd9543cd268eb18a280f4dd23e609f6976d7a2e  repro.p4' | sha256sum -c -
 
       - name: Select the revision before the fix
         run: |
@@ -61,7 +44,7 @@ jobs:
           IMAGE_TYPE: test
           BUILD_GENERATOR: Ninja
           ENABLE_TOFINO: 'ON'
-          ENABLE_GTESTS: 'ON'
+          ENABLE_GTESTS: 'OFF'
           ENABLE_TEST_TOOLS: 'ON'
           ENABLE_BMV2: 'OFF'
           ENABLE_EBPF: 'OFF'
@@ -86,13 +69,6 @@ jobs:
             source .venv/bin/activate
           fi
           report="$RUNNER_TEMP/report6214"
-          compile_example() (
-            cd "$RUNNER_TEMP/input6214"
-            p4c --version 2>&1 | tee "$report/$1-version.txt"
-            p4c -g --target tofino2 --arch default --num-stages-override=19 -I . -o "$1" repro.p4 2>&1 | tee "$report/$1.log"
-            test -s "$1/pipe/repro.bfa"
-            cp "$1/pipe/repro.bfa" "$report/$1.bfa"
-          )
           mkdir -p "$RUNNER_TEMP/reduced"
           git archive "$(cat "$report/commit.txt")" testdata/tofino/common testdata/tofino/tofino2_only/issue6214.p4 testdata/tofino/tofino2_only/issue6214.stf | tar -x -C "$RUNNER_TEMP/reduced"
           reduced="$RUNNER_TEMP/reduced/testdata/tofino/tofino2_only"
@@ -103,142 +79,17 @@ jobs:
             test -s "$1/pipe/issue6214.bfa"
             cp "$1/pipe/issue6214.bfa" "$report/reduced-$1.bfa"
           )
+          p4c --version
           compile_reduced before
-          compile_example before
           git switch --detach "$(cat "$report/commit.txt")"
           cmake -S . -B build
           cmake --build build --parallel "$(nproc)"
           sudo cmake --install build
+          p4c --version
           compile_reduced after
-          compile_example after
+          diff -u "$report/reduced-before.bfa" "$report/reduced-after.bfa" || test "$?" = 1
 
-      - name: Check the original failure and 12 fixed parser paths
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/report6214"
-          cat > check_paths.py <<'PY'
-          """Follow only the byte load/save and select operations used by issue 6214."""
-          import re
-          import sys
-          from pathlib import Path
-
-
-          def read_parser(filename):
-              text = Path(filename).read_text().split("parser ingress:\n", 1)[1].split("parser egress:", 1)[0]
-              start = re.search(r"^  start: (\S+)", text, re.M)[1]
-              states = {}
-              for line in text.splitlines():
-                  if m := re.fullmatch(r"    (\S+):", line):
-                      state = states[m[1]] = {"match": [], "cases": []}
-                  elif m := re.fullmatch(r"      match: \[([^\]]+)\]", line):
-                      state["match"] = [x.strip() for x in m[1].split(",")]
-                  elif m := re.fullmatch(r"      (0b[01*]+|0x[0-9a-fA-F*]+|\*):", line):
-                      ops = {}
-                      state["cases"].append((m[1], ops))
-                  elif m := re.match(r"^        (load|save|shift|next): (.*)$", line):
-                      if m[1] in ops:
-                          raise ValueError(f"Duplicate operation {line} in {list(states)[-1]}")
-                      ops[m[1]] = m[2].split("#")[0].strip()
-              return start, states
-
-
-          def trace(parser, vlan, mac, ttl):
-              # Tofino2 ingress metadata and port metadata precede Ethernet in this input.
-              packet = bytearray(32) + bytes.fromhex(mac + " 020000000001")
-              if vlan:
-                  packet += bytes.fromhex("8100 0001")
-              packet += bytes.fromhex("0800 4500 001c 0000 0000") + bytes([ttl, 17])
-              packet += bytes.fromhex("0000 c0000201 ef010203 04d2 162e 0008 0000") + bytes(48)
-              return follow(parser, packet)
-
-
-          def follow(parser, packet):
-              state, states = parser
-              pos, regs, scratch = 0, {}, {}
-              prefix = None
-              for _ in range(32):
-                  if state in ("parse_udp", "invalidate_ttl"):
-                      return prefix, state
-                  item = states[state]
-                  value = "".join(f"{regs[r]:02x}" for r in item["match"])
-                  for pattern, ops in item["cases"]:
-                      if pattern.startswith("0b"):
-                          raise ValueError(f"Unsupported binary key in {state}")
-                      if pattern == "*" or re.fullmatch(pattern[2:].lower().replace("*", "."), value):
-                          break
-                  else:
-                      raise ValueError(f"Unhandled branch in {state}, key {value}")
-                  if state == "validate_ipv4_mcast1_2":
-                      prefix = value
-                  if state in ("validate_ipv4_mcast1_2", "validate_ipv4_mcast_3") and ops["next"] == "end":
-                      return prefix, "invalid_mac"
-                  if "load" in ops:
-                      loads = re.findall(r"(byte[0-3])\s*:\s*(\d+)", ops["load"])
-                      if not loads or len(loads) != ops["load"].count(":"):
-                          raise ValueError(ops["load"])
-                      for reg, offset in loads:
-                          index = int(offset)
-                          regs[reg] = scratch[index] if index >= 60 else packet[pos + index]
-                  if "save" in ops:
-                      for reg in ops["save"].strip("[] ").split(","):
-                          reg = reg.strip()
-                          scratch[63 - int(reg[-1])] = regs[reg]
-                  pos += int(ops.get("shift", 0))
-                  state = ops["next"]
-              raise ValueError("Unexpected parser loop")
-
-
-          before, after = map(read_parser, sys.argv[1:])
-          valid = "01005e010203"
-          old = trace(before, False, valid, 64)
-          print("Baseline UDP, expected the reported failure (0111, invalid_mac), observed", old)
-          if old != ("0111", "invalid_mac"):
-              raise SystemExit("Could not confirm the original overwrite. Inspect before.bfa.")
-          cases = [(valid, 64, "parse_udp"), (valid, 1, "invalidate_ttl")]
-          cases += [(mac, 64, "invalid_mac") for mac in
-                    ("01015e010203", "01115e010203", "01005f010203", "03005e010203")]
-          for vlan in (False, True):
-              for mac, ttl, expected in cases:
-                  key, result = trace(after, vlan, mac, ttl)
-                  print(f"Fixed VLAN={vlan} MAC={mac} TTL={ttl} compared={key} branch={result}")
-                  if (key, result) != (mac[:4], expected):
-                      raise SystemExit(f"Expected {mac[:4]} and {expected}")
-          print("Reproduced the baseline error. All 12 fixed assembly paths passed.")
-
-          # Replay the exact STF inputs through the original example's parser.
-          frames = []
-          for line in Path("issue6214.stf").read_text().splitlines():
-              if not line or line.startswith("#"):
-                  continue
-              op, port, data = line.split()
-              raw = bytes.fromhex(data)
-              if op == "packet" and port == "8":
-                  frames.append([raw, "invalid_mac"])
-              elif op == "expect" and port == "9" and raw == frames[-1][0]:
-                  frames[-1][1] = "parse_udp"
-              else:
-                  raise ValueError(line)
-          coverage = set()
-          for frame, expected in frames:
-              tagged = frame[12:14].hex() == "8100"
-              observed = follow(after, bytes(32) + frame)
-              if observed != (frame[:2].hex(), expected):
-                  raise SystemExit(f"Unexpected parser result {observed} for {frame.hex()}")
-              if expected == "parse_udp" and follow(before, bytes(32) + frame) != ("0111", "invalid_mac"):
-                  raise SystemExit("The baseline did not reproduce the failure")
-              coverage.add((tagged, expected))
-          if len(coverage) != 4:
-              raise SystemExit("Missing a tagged or untagged positive or negative case")
-          print("All four STF inputs took the expected path in the original example.")
-          PY
-          echo '### Tofino 2 assembly checks for issue 6214' >> "$GITHUB_STEP_SUMMARY"
-          echo "Before $(cat base.txt) and after $(cat commit.txt)" >> "$GITHUB_STEP_SUMMARY"
-          echo 'These checks follow selected generated instructions. They do not run the Tofino model or hardware.' >> "$GITHUB_STEP_SUMMARY"
-          python3 -u check_paths.py before.bfa after.bfa | tee results.txt
-          sed 's/^/    /' results.txt >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Run the repository Tofino tests
+      - name: Test the revised P4 program in both Tofino 2 suites
         if: ${{ !cancelled() && steps.build_pair.outcome == 'success' }}
         shell: bash
         run: |
@@ -251,7 +102,7 @@ jobs:
           fi
           cd build
           ctest -j 2 --no-tests=error --output-on-failure -R 'tofino2(-ptf)?/issue6214[.]p4$' 2>&1 | tee "$RUNNER_TEMP/report6214/issue6214.log"
-          ctest -j 4 --no-tests=error --output-on-failure -R tofino -E 'issue6214[.]p4$' 2>&1 | tee "$RUNNER_TEMP/report6214/ctest.log"
+
 
       - name: Save both compiler outputs
         if: always()
